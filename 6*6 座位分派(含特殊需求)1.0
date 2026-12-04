@@ -1,0 +1,500 @@
+// ===== 基本參數設定（固定 6 列 × 6 排，共 36 個座位） =====
+const CONFIG = {
+  SOURCE_SHEET: '學生名單', // 選填：若有此工作表，會自動帶入學生姓名（A欄=座號, B欄=姓名）
+  OUTPUT_SHEET: '座位表',   // 輸出 6×6 座位表的工作表名稱
+  ROWS: 6,
+  COLS: 6,
+  TOTAL_SEATS: 36,
+  NUMBERING_MODE: 'ROW',   // 'ROW' = 橫向編號(第1列1~6); 'COL' = 縱向編號(第1排1~6)
+  MAX_ATTEMPTS: 500
+};
+
+const VALID_ZONES = ['前2列', '後2列', '左2排', '右2排', '其他區域'];
+
+/**
+ * 開啟試算表時建立選單
+ */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('🪑 座位生成器')
+    .addItem('輸入特殊需求並產生座位表 (6×6)', 'openSpecialNeedsDialog')
+    .addToUi();
+}
+
+/**
+ * 執行前跳出互動視窗，詢問特殊需求的「座號」與「區域」
+ */
+function openSpecialNeedsDialog() {
+  const initialData = getInitialSpecialNeedsFromSheet();
+  const initialJson = JSON.stringify(initialData).replace(/</g, '\\u003c');
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: "Microsoft JhengHei", Arial, sans-serif; padding: 14px; margin: 0; color: #222; font-size: 14px; }
+    h3 { margin: 0 0 8px 0; font-size: 16px; }
+    .hint { font-size: 12px; color: #555; background: #f4f6f8; padding: 8px 10px; border-radius: 6px; margin-bottom: 12px; line-height: 1.5; }
+    .form-row { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+    input[type="number"], select { padding: 7px 8px; border: 1px solid #ccc; border-radius: 4px; font-size: 14px; }
+    input[type="number"] { width: 85px; }
+    select { flex: 1; }
+    button { cursor: pointer; border: none; border-radius: 4px; padding: 8px 12px; font-size: 14px; }
+    .btn-add { background: #1a73e8; color: #fff; }
+    .btn-add:hover { background: #1557b0; }
+    .btn-del { background: #fce8e6; color: #c5221f; padding: 4px 8px; font-size: 12px; }
+    .list-box { border: 1px solid #ddd; border-radius: 6px; height: 220px; overflow-y: auto; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 7px 10px; border-bottom: 1px solid #eee; text-align: left; font-size: 13px; }
+    th { background: #f8f9fa; position: sticky; top: 0; }
+    .empty-msg { text-align: center; color: #888; padding: 30px 10px; font-size: 13px; }
+    .footer { display: flex; justify-content: flex-end; gap: 8px; align-items: center; }
+    .btn-cancel { background: #e8eaed; color: #333; }
+    .btn-run { background: #188038; color: #fff; font-weight: bold; }
+    .btn-run:hover { background: #13672c; }
+    .btn-run:disabled { background: #9aa0a6; cursor: not-allowed; }
+    #status { color: #c5221f; font-size: 12px; margin-right: auto; }
+  </style>
+</head>
+<body>
+  <h3>設定特殊需求座位（執行前確認）</h3>
+  <div class="hint">
+    輸入有特殊需求的學生<strong>座號（1～36）</strong>與<strong>區域</strong>，可新增多位。<br>
+    其餘未設定的座號將自動隨機分派至剩餘空位。
+  </div>
+
+  <div class="form-row">
+    <input type="number" id="seatNo" min="1" max="36" placeholder="座號 1~36">
+    <select id="zone">
+      <option value="前2列">前2列（第1~2列）</option>
+      <option value="後2列">後2列（第5~6列）</option>
+      <option value="左2排">左2排（第1~2排）</option>
+      <option value="右2排">右2排（第5~6排）</option>
+      <option value="其他區域">其他區域（中間4格）</option>
+    </select>
+    <button class="btn-add" onclick="addEntry()">＋ 加入</button>
+  </div>
+
+  <div class="list-box">
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 75px;">座號</th>
+          <th>特殊需求區域</th>
+          <th style="width: 60px;">操作</th>
+        </tr>
+      </thead>
+      <tbody id="listBody"></tbody>
+    </table>
+  </div>
+
+  <div class="footer">
+    <span id="status"></span>
+    <button class="btn-cancel" onclick="google.script.host.close()">取消</button>
+    <button class="btn-run" id="runBtn" onclick="submitAndGenerate()">產生 6×6 座位表</button>
+  </div>
+
+  <script>
+    var entries = ${initialJson};
+
+    function renderList() {
+      var tbody = document.getElementById('listBody');
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="3" class="empty-msg">尚未設定特殊需求（可直接按產生，全員隨機排位）</td></tr>';
+        return;
+      }
+      var html = '';
+      for (var i = 0; i < entries.length; i++) {
+        html += '<tr>'
+          + '<td><strong>' + entries[i].seatNo + ' 號</strong></td>'
+          + '<td>' + entries[i].zone + '</td>'
+          + '<td><button class="btn-del" onclick="removeEntry(' + i + ')">移除</button></td>'
+          + '</tr>';
+      }
+      tbody.innerHTML = html;
+    }
+
+    function addEntry() {
+      var seatInput = document.getElementById('seatNo');
+      var zoneSelect = document.getElementById('zone');
+      var status = document.getElementById('status');
+      status.textContent = '';
+
+      var num = parseInt(seatInput.value, 10);
+      if (isNaN(num) || num < 1 || num > 36) {
+        status.textContent = '請輸入 1～36 之間的座號。';
+        seatInput.focus();
+        return;
+      }
+
+      var zone = zoneSelect.value;
+      var updated = false;
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].seatNo === num) {
+          entries[i].zone = zone;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        entries.push({ seatNo: num, zone: zone });
+        entries.sort(function(a, b) { return a.seatNo - b.seatNo; });
+      }
+
+      seatInput.value = '';
+      seatInput.focus();
+      renderList();
+    }
+
+    function removeEntry(index) {
+      entries.splice(index, 1);
+      renderList();
+    }
+
+    document.getElementById('seatNo').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addEntry();
+      }
+    });
+
+    function submitAndGenerate() {
+      var runBtn = document.getElementById('runBtn');
+      var status = document.getElementById('status');
+      runBtn.disabled = true;
+      runBtn.textContent = '排位中...';
+      status.textContent = '';
+
+      google.script.run
+        .withSuccessHandler(function() {
+          google.script.host.close();
+        })
+        .withFailureHandler(function(err) {
+          runBtn.disabled = false;
+          runBtn.textContent = '產生 6×6 座位表';
+          status.textContent = err.message || '發生錯誤，請檢查設定。';
+        })
+        .runSeatingGenerator(entries);
+    }
+
+    renderList();
+  </script>
+</body>
+</html>`;
+
+  const output = HtmlService.createHtmlOutput(html)
+    .setWidth(460)
+    .setHeight(470);
+  SpreadsheetApp.getUi().showModalDialog(output, '座位生成器設定');
+}
+
+/**
+ * 若試算表已有「學生名單」且填有區域需求，開啟視窗時自動預載（可再增刪）
+ */
+function getInitialSpecialNeedsFromSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(CONFIG.SOURCE_SHEET);
+  if (!sheet) return [];
+
+  const data = sheet.getDataRange().getValues();
+  const list = [];
+  const seen = new Set();
+
+  for (let i = 1; i < data.length; i++) {
+    const seatNo = parseInt(String(data[i][0] || '').trim(), 10);
+    if (isNaN(seatNo) || seatNo < 1 || seatNo > CONFIG.TOTAL_SEATS || seen.has(seatNo)) continue;
+
+    // 支援試算表第 3 欄（C欄）或第 4 欄（D欄）填寫區域
+    const colC = String(data[i][2] || '').trim();
+    const colD = String(data[i][3] || '').trim();
+    const zone = VALID_ZONES.includes(colC) ? colC : (VALID_ZONES.includes(colD) ? colD : '');
+
+    if (zone) {
+      seen.add(seatNo);
+      list.push({ seatNo, zone });
+    }
+  }
+  return list.sort((a, b) => a.seatNo - b.seatNo);
+}
+
+/**
+ * 主程式：接收對話框傳入的特殊需求，產生 6×6 座位表
+ */
+function runSeatingGenerator(specialNeeds) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const nameMap = loadStudentNames(ss);
+
+  // 1. 建立座號對應的特殊需求表與基本容量檢查
+  const specialMap = new Map();
+  const zoneCounts = { '前2列': 0, '後2列': 0, '左2排': 0, '右2排': 0, '其他區域': 0 };
+
+  (specialNeeds || []).forEach(item => {
+    const num = parseInt(item.seatNo, 10);
+    const zone = String(item.zone || '').trim();
+    if (isNaN(num) || num < 1 || num > CONFIG.TOTAL_SEATS) {
+      throw new Error(`座號「${item.seatNo}」超出 1～${CONFIG.TOTAL_SEATS} 範圍。`);
+    }
+    if (!VALID_ZONES.includes(zone)) {
+      throw new Error(`不支援的區域「${zone}」。`);
+    }
+    specialMap.set(num, zone);
+  });
+
+  specialMap.forEach(zone => { zoneCounts[zone]++; });
+
+  if (zoneCounts['其他區域'] > 4) {
+    throw new Error(`「其他區域（中間4格）」最多容納 4 人，目前設定了 ${zoneCounts['其他區域']} 人。`);
+  }
+  ['前2列', '後2列', '左2排', '右2排'].forEach(z => {
+    if (zoneCounts[z] > 12) {
+      throw new Error(`「${z}」最多容納 12 人，目前設定了 ${zoneCounts[z]} 人。`);
+    }
+  });
+  const outerTotal = zoneCounts['前2列'] + zoneCounts['後2列'] + zoneCounts['左2排'] + zoneCounts['右2排'];
+  if (outerTotal > 32) {
+    throw new Error(`前/後/左/右四區合計最多容納 32 人，目前設定了 ${outerTotal} 人。`);
+  }
+
+  // 2. 建立 1~36 號學生清單
+  const students = [];
+  for (let num = 1; num <= CONFIG.TOTAL_SEATS; num++) {
+    students.push({
+      seatNo: num,
+      name: nameMap.get(num) || '',
+      zone: specialMap.get(num) || ''
+    });
+  }
+
+  const specialStudents = students.filter(s => s.zone !== '');
+  const generalStudents = students.filter(s => s.zone === '');
+
+  // 3. 約束優先排位（依區域剩餘裕度最小者優先 + 重試機制）
+  let finalGrid = null;
+
+  for (let attempt = 0; attempt < CONFIG.MAX_ATTEMPTS; attempt++) {
+    const grid = Array.from({ length: CONFIG.ROWS }, () => Array(CONFIG.COLS).fill(null));
+    const unassigned = shuffle([...specialStudents]);
+    let success = true;
+
+    while (unassigned.length > 0) {
+      // 計算每個尚未排完區域的「剩餘裕度 = 可用空位數 - 該區剩餘人數」
+      const remainingByZone = {};
+      unassigned.forEach(s => {
+        remainingByZone[s.zone] = (remainingByZone[s.zone] || 0) + 1;
+      });
+
+      let bestZone = null;
+      let minSlack = Infinity;
+      let bestCells = [];
+
+      Object.keys(remainingByZone).forEach(z => {
+        const cells = getAvailableCells(grid, z);
+        const slack = cells.length - remainingByZone[z];
+        if (slack < minSlack) {
+          minSlack = slack;
+          bestZone = z;
+          bestCells = cells;
+        }
+      });
+
+      if (minSlack < 0 || bestCells.length === 0) {
+        success = false;
+        break;
+      }
+
+      // 從最緊迫區域中取一位學生，隨機放入該區域的空位
+      const idx = unassigned.findIndex(s => s.zone === bestZone);
+      const student = unassigned.splice(idx, 1)[0];
+      const pick = bestCells[Math.floor(Math.random() * bestCells.length)];
+      grid[pick.r][pick.c] = student;
+    }
+
+    if (!success) continue;
+
+    // 將其餘一般生隨機填入剩餘空位
+    const remainingCells = [];
+    for (let r = 0; r < CONFIG.ROWS; r++) {
+      for (let c = 0; c < CONFIG.COLS; c++) {
+        if (!grid[r][c]) remainingCells.push({ r, c });
+      }
+    }
+    const shuffledGeneral = shuffle([...generalStudents]);
+    const shuffledCells = shuffle(remainingCells);
+    for (let i = 0; i < shuffledGeneral.length; i++) {
+      const cell = shuffledCells[i];
+      grid[cell.r][cell.c] = shuffledGeneral[i];
+    }
+
+    finalGrid = grid;
+    break;
+  }
+
+  if (!finalGrid) {
+    throw new Error('找不到符合所有特殊區域條件的排法，請檢查各區人數是否衝突（例如前2列與左2排重疊過多）。');
+  }
+
+  // 4. 繪製 6×6 座位表並自動切換檢視
+  const outSheet = renderGrid(ss, finalGrid, specialStudents.length);
+  ss.setActiveSheet(outSheet);
+  return 'OK';
+}
+
+/**
+ * 讀取「學生名單」中的姓名（選填）
+ */
+function loadStudentNames(ss) {
+  const map = new Map();
+  const sheet = ss.getSheetByName(CONFIG.SOURCE_SHEET);
+  if (!sheet) return map;
+
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    const num = parseInt(String(data[i][0] || '').trim(), 10);
+    const name = String(data[i][1] || '').trim();
+    if (!isNaN(num) && num >= 1 && num <= CONFIG.TOTAL_SEATS && name) {
+      map.set(num, name);
+    }
+  }
+  return map;
+}
+
+/**
+ * 取得指定區域目前仍為空的格子
+ */
+function getAvailableCells(grid, zone) {
+  const cells = [];
+  for (let r = 0; r < CONFIG.ROWS; r++) {
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      if (grid[r][c] === null && matchZone(r, c, zone)) {
+        cells.push({ r, c });
+      }
+    }
+  }
+  return cells;
+}
+
+/**
+ * 判斷座標是否符合 5 大區域
+ */
+function matchZone(r, c, zone) {
+  switch (zone) {
+    case '前2列':    return r === 0 || r === 1;
+    case '後2列':    return r === 4 || r === 5;
+    case '左2排':    return c === 0 || c === 1;
+    case '右2排':    return c === 4 || c === 5;
+    case '其他區域': return (r === 2 || r === 3) && (c === 2 || c === 3);
+    default:         return true;
+  }
+}
+
+/**
+ * 網格座標轉座位編號 (1~36)
+ */
+function rcToSeatNo(r, c) {
+  if (CONFIG.NUMBERING_MODE === 'COL') {
+    return c * CONFIG.ROWS + r + 1;
+  }
+  return r * CONFIG.COLS + c + 1;
+}
+
+/**
+ * Fisher-Yates 洗牌
+ */
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * 繪製 6×6 座位表（含列/排標頭與特殊需求淡底色標示）
+ */
+function renderGrid(ss, grid, specialCount) {
+  let outSheet = ss.getSheetByName(CONFIG.OUTPUT_SHEET);
+  if (!outSheet) {
+    outSheet = ss.insertSheet(CONFIG.OUTPUT_SHEET);
+  }
+  outSheet.clear();
+
+  // 第 1 列：講台
+  outSheet.getRange(1, 2, 1, CONFIG.COLS).merge()
+    .setValue('【 講 台 】')
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setFontSize(14)
+    .setBackground('#E8EEF5');
+  outSheet.setRowHeight(1, 36);
+
+  // 第 2 列：排標頭（左到右 第1排~第6排）
+  const colHeaders = [['', '第 1 排（左）', '第 2 排（左）', '第 3 排', '第 4 排', '第 5 排（右）', '第 6 排（右）']];
+  outSheet.getRange(2, 1, 1, CONFIG.COLS + 1)
+    .setValues(colHeaders)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setBackground('#F4F6F8');
+  outSheet.setRowHeight(2, 28);
+
+  // 第 3~8 列：列標頭 + 6×6 座位內容
+  const rowLabels = [['第 1 列（前）'], ['第 2 列（前）'], ['第 3 列'], ['第 4 列'], ['第 5 列（後）'], ['第 6 列（後）']];
+  outSheet.getRange(3, 1, CONFIG.ROWS, 1)
+    .setValues(rowLabels)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setBackground('#F4F6F8');
+
+  const values = [];
+  const bgColors = [];
+
+  for (let r = 0; r < CONFIG.ROWS; r++) {
+    const rowVal = [];
+    const rowBg = [];
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      const s = grid[r][c];
+      const seatNum = rcToSeatNo(r, c);
+      if (s) {
+        const studentLabel = s.name ? `${s.seatNo}號 ${s.name}` : `${s.seatNo}號`;
+        const zoneTag = s.zone ? `\n★ ${s.zone}` : '';
+        rowVal.push(`座位 ${seatNum}\n${studentLabel}${zoneTag}`);
+        rowBg.push(s.zone ? '#FFF8E1' : '#FFFFFF'); // 特殊需求以淡黃色標註方便核對
+      } else {
+        rowVal.push(`座位 ${seatNum}\n（空位）`);
+        rowBg.push('#F9F9F9');
+      }
+    }
+    values.push(rowVal);
+    bgColors.push(rowBg);
+  }
+
+  const seatRange = outSheet.getRange(3, 2, CONFIG.ROWS, CONFIG.COLS);
+  seatRange.setValues(values)
+    .setBackgrounds(bgColors)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontSize(11)
+    .setBorder(true, true, true, true, true, true);
+
+  // 欄寬與列高
+  outSheet.setColumnWidth(1, 100);
+  for (let c = 2; c <= CONFIG.COLS + 1; c++) {
+    outSheet.setColumnWidth(c, 125);
+  }
+  for (let r = 3; r < 3 + CONFIG.ROWS; r++) {
+    outSheet.setRowHeight(r, 68);
+  }
+
+  // 底部備註
+  const timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy/MM/dd HH:mm:ss');
+  outSheet.getRange(10, 2, 1, CONFIG.COLS).merge()
+    .setValue(`產生時間：${timestamp} ｜ 特殊需求人數：${specialCount} 人（淡黃底色標記）`)
+    .setFontSize(10)
+    .setFontColor('#555555');
+
+  return outSheet;
+}
