@@ -1,0 +1,1367 @@
+// ===== 基本參數設定（教室固定 6 行，各行列數於執行前視窗設定） =====
+const CONFIG = {
+  SOURCE_SHEET: '學生名單', // 選填：若有此工作表，自動帶入姓名（A欄=座號, B欄=姓名）與預設特殊需求
+  OUTPUT_SHEET: '座位表',   // 輸出座位表的工作表名稱
+  COLS: 6,                 // 教室固定 6 行
+  NUMBERING_MODE: 'ROW',   // 'ROW' = 橫向編號（依列由左至右）; 'COL' = 縱向編號（依行由前至後）
+  MAX_ATTEMPTS: 250,       // 嚴格棋盤模式最大重試次數
+  WEIGHTED_TRIALS: 120     // 加權模式（男生先排＋女生隔離）隨機尋優次數
+};
+
+const VALID_ZONES = ['前2列', '後2列', '左2排', '右2排', '其他區域'];
+const PROP_KEY_SETTINGS = 'SEATING_GEN_LAST_SETTINGS_V1';
+
+/**
+ * 開啟試算表時建立上方選單
+ */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('🪑 座位生成器')
+    .addItem('設定條件並產生座位表', 'openSeatingDialog')
+    .addToUi();
+}
+
+/**
+ * 執行前跳出整合設定視窗：
+ * 1. 各行座位數（固定 6 行）
+ * 2. 女生／男生座號區間（50% 嚴格交錯；非 50% 男生先排不連座、女生隔離）
+ * 3. 特殊需求（座號、區域）
+ */
+function openSeatingDialog() {
+  const saved = loadSavedSettings();
+  const initialSpecialNeeds = getInitialSpecialNeedsFromSheet();
+  const initialState = {
+    colRows: saved.colRows,
+    girlStart: saved.girlStart,
+    girlEnd: saved.girlEnd,
+    boyStart: saved.boyStart,
+    boyEnd: saved.boyEnd,
+    specialNeeds: initialSpecialNeeds
+  };
+  const stateJson = JSON.stringify(initialState).replace(/</g, '\\u003c');
+
+  const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: "Microsoft JhengHei", Arial, sans-serif; padding: 14px 16px; margin: 0; color: #202124; font-size: 13px; }
+    .section { border: 1px solid #dadce0; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: #fff; }
+    .section-title { font-weight: bold; font-size: 14px; margin: 0 0 8px 0; color: #1a73e8; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .badge-rule { font-size: 11px; background: #e8f0fe; color: #1967d2; padding: 2px 7px; border-radius: 10px; font-weight: normal; white-space: nowrap; }
+    .cols-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; text-align: center; }
+    .col-item label { display: block; font-size: 12px; color: #5f6368; margin-bottom: 3px; }
+    .col-item input { width: 100%; padding: 5px 4px; text-align: center; border: 1px solid #ccc; border-radius: 4px; font-size: 14px; }
+    .live-info { font-size: 12px; color: #444; margin-top: 7px; background: #f8f9fa; padding: 6px 8px; border-radius: 4px; line-height: 1.45; }
+    .live-info.err { background: #fce8e6; color: #c5221f; }
+    .live-info.ok { background: #e6f4ea; color: #137333; }
+    .live-info.info { background: #e8f0fe; color: #174ea6; }
+    .live-info.warn { background: #fef7e0; color: #b06000; }
+    .gender-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .gender-row:last-of-type { margin-bottom: 0; }
+    .g-tag { display: inline-block; width: 46px; text-align: center; padding: 3px 0; border-radius: 4px; font-weight: bold; font-size: 12px; }
+    .g-f { background: #fce8ec; color: #b80672; }
+    .g-m { background: #e8f0fe; color: #1967d2; }
+    .g-none { background: #fce8e6; color: #c5221f; }
+    input[type="number"], select { padding: 5px 7px; border: 1px solid #ccc; border-radius: 4px; font-size: 13px; }
+    .num-sm { width: 72px; text-align: center; }
+    .count-text { font-size: 12px; color: #5f6368; }
+    .form-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+    .form-row select { flex: 1; }
+    button { cursor: pointer; border: none; border-radius: 4px; padding: 7px 12px; font-size: 13px; }
+    .btn-add { background: #1a73e8; color: #fff; }
+    .btn-add:hover { background: #1557b0; }
+    .btn-del { background: #fce8e6; color: #c5221f; padding: 3px 8px; font-size: 12px; }
+    .list-box { border: 1px solid #e0e0e0; border-radius: 6px; height: 140px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 5px 8px; border-bottom: 1px solid #eee; text-align: left; font-size: 12px; }
+    th { background: #f8f9fa; position: sticky; top: 0; }
+    .empty-msg { text-align: center; color: #888; padding: 24px 8px; }
+    .footer { display: flex; justify-content: flex-end; gap: 8px; align-items: center; margin-top: 8px; }
+    .btn-cancel { background: #e8eaed; color: #333; }
+    .btn-run { background: #188038; color: #fff; font-weight: bold; padding: 8px 16px; }
+    .btn-run:hover { background: #13672c; }
+    .btn-run:disabled { background: #9aa0a6; cursor: not-allowed; }
+    #status { color: #c5221f; font-size: 12px; margin-right: auto; line-height: 1.3; }
+  </style>
+</head>
+<body>
+  <!-- 區塊 1：6 行各行座位數 -->
+  <div class="section">
+    <div class="section-title">
+      <span>1. 教室座位格局（固定 6 行）</span>
+      <span class="badge-rule">設定每行列數</span>
+    </div>
+    <div class="cols-grid">
+      <div class="col-item"><label>第 1 行(左)</label><input type="number" id="col0" min="0" max="12"></div>
+      <div class="col-item"><label>第 2 行(左)</label><input type="number" id="col1" min="0" max="12"></div>
+      <div class="col-item"><label>第 3 行</label><input type="number" id="col2" min="0" max="12"></div>
+      <div class="col-item"><label>第 4 行</label><input type="number" id="col3" min="0" max="12"></div>
+      <div class="col-item"><label>第 5 行(右)</label><input type="number" id="col4" min="0" max="12"></div>
+      <div class="col-item"><label>第 6 行(右)</label><input type="number" id="col5" min="0" max="12"></div>
+    </div>
+    <div class="live-info" id="seatSummary"></div>
+  </div>
+
+  <!-- 區塊 2：男女座號區間 -->
+  <div class="section">
+    <div class="section-title">
+      <span>2. 男女生座號區間</span>
+      <span class="badge-rule">非50%時：男生先排不連座、女生隔離</span>
+    </div>
+    <div class="gender-row">
+      <span class="g-tag g-f">女生</span>
+      <span>座號</span>
+      <input type="number" id="girlStart" class="num-sm" min="1" placeholder="起號">
+      <span>～</span>
+      <input type="number" id="girlEnd" class="num-sm" min="1" placeholder="迄號">
+      <span class="count-text" id="girlCountText"></span>
+    </div>
+    <div class="gender-row">
+      <span class="g-tag g-m">男生</span>
+      <span>座號</span>
+      <input type="number" id="boyStart" class="num-sm" min="1" placeholder="起號">
+      <span>～</span>
+      <input type="number" id="boyEnd" class="num-sm" min="1" placeholder="迄號">
+      <span class="count-text" id="boyCountText"></span>
+    </div>
+    <div class="live-info" id="matchSummary"></div>
+  </div>
+
+  <!-- 區塊 3：特殊需求座位 -->
+  <div class="section">
+    <div class="section-title">
+      <span>3. 特殊需求座位（選填）</span>
+      <span class="badge-rule">其餘學生自動隨機分派</span>
+    </div>
+    <div class="form-row">
+      <input type="number" id="seatNo" class="num-sm" min="1" placeholder="座號">
+      <select id="zone">
+        <option value="前2列">前2列（最前面 2 列）</option>
+        <option value="後2列">後2列（最後面 2 列）</option>
+        <option value="左2排">左2排（第 1～2 行）</option>
+        <option value="右2排">右2排（第 5～6 行）</option>
+        <option value="其他區域">其他區域（中間區塊）</option>
+      </select>
+      <button class="btn-add" onclick="addEntry()">＋ 加入</button>
+    </div>
+    <div class="list-box">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 65px;">座號</th>
+            <th style="width: 75px;">性別</th>
+            <th>特殊需求區域</th>
+            <th style="width: 55px;">操作</th>
+          </tr>
+        </thead>
+        <tbody id="listBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span id="status"></span>
+    <button class="btn-cancel" onclick="google.script.host.close()">取消</button>
+    <button class="btn-run" id="runBtn" onclick="submitAndGenerate()">產生座位表</button>
+  </div>
+
+  <script>
+    var initState = ${stateJson};
+    var entries = initState.specialNeeds || [];
+
+    for (var i = 0; i < 6; i++) {
+      document.getElementById('col' + i).value = initState.colRows[i];
+      document.getElementById('col' + i).addEventListener('input', updateSummary);
+    }
+    document.getElementById('girlStart').value = initState.girlStart !== null ? initState.girlStart : '';
+    document.getElementById('girlEnd').value = initState.girlEnd !== null ? initState.girlEnd : '';
+    document.getElementById('boyStart').value = initState.boyStart !== null ? initState.boyStart : '';
+    document.getElementById('boyEnd').value = initState.boyEnd !== null ? initState.boyEnd : '';
+
+    ['girlStart', 'girlEnd', 'boyStart', 'boyEnd'].forEach(function(id) {
+      document.getElementById(id).addEventListener('input', function() {
+        updateSummary();
+        renderList();
+      });
+    });
+
+    function getColRows() {
+      var arr = [];
+      for (var i = 0; i < 6; i++) {
+        var v = parseInt(document.getElementById('col' + i).value, 10);
+        arr.push(isNaN(v) || v < 0 ? 0 : v);
+      }
+      return arr;
+    }
+
+    function parseRange(startId, endId) {
+      var sRaw = document.getElementById(startId).value.trim();
+      var eRaw = document.getElementById(endId).value.trim();
+      if (sRaw === '' && eRaw === '') return { empty: true, valid: true, start: null, end: null, count: 0 };
+      var s = parseInt(sRaw, 10);
+      var e = parseInt(eRaw, 10);
+      if (isNaN(s) || isNaN(e) || s < 1 || e < s) {
+        return { empty: false, valid: false, start: s, end: e, count: 0 };
+      }
+      return { empty: false, valid: true, start: s, end: e, count: e - s + 1 };
+    }
+
+    function detectGender(seatNo) {
+      var g = parseRange('girlStart', 'girlEnd');
+      var b = parseRange('boyStart', 'boyEnd');
+      if (g.valid && !g.empty && seatNo >= g.start && seatNo <= g.end) return 'F';
+      if (b.valid && !b.empty && seatNo >= b.start && seatNo <= b.end) return 'M';
+      return '';
+    }
+
+    function updateSummary() {
+      var colRows = getColRows();
+      var totalSeats = 0, evenCount = 0, oddCount = 0;
+      for (var c = 0; c < 6; c++) {
+        totalSeats += colRows[c];
+        for (var r = 0; r < colRows[c]; r++) {
+          if ((r + c) % 2 === 0) evenCount++;
+          else oddCount++;
+        }
+      }
+      var maxPart = Math.max(evenCount, oddCount);
+      document.getElementById('seatSummary').textContent =
+        '總座位數：' + totalSeats + ' 位（棋盤單色不連座上限：' + maxPart + ' 格）';
+
+      var g = parseRange('girlStart', 'girlEnd');
+      var b = parseRange('boyStart', 'boyEnd');
+      document.getElementById('girlCountText').textContent = g.valid ? ('共 ' + g.count + ' 人') : '區間無效';
+      document.getElementById('boyCountText').textContent = b.valid ? ('共 ' + b.count + ' 人') : '區間無效';
+
+      var matchEl = document.getElementById('matchSummary');
+      var msg = '';
+      var cls = 'ok';
+
+      if (!g.valid || !b.valid) {
+        msg = '請輸入正確的起迄座號（起號須小於等於迄號）。';
+        cls = 'err';
+      } else if (!g.empty && !b.empty && !(g.end < b.start || b.end < g.start)) {
+        msg = '女生與男生座號區間重疊，請修正。';
+        cls = 'err';
+      } else {
+        var totalStudents = g.count + b.count;
+        if (totalStudents === 0) {
+          msg = '請至少設定一組學生座號區間。';
+          cls = 'err';
+        } else if (totalStudents > totalSeats) {
+          msg = '學生總數 ' + totalStudents + ' 人超過總座位 ' + totalSeats + ' 位！';
+          cls = 'err';
+        } else {
+          var spare = totalSeats - totalStudents;
+          if (g.count === b.count) {
+            msg = '學生共 ' + totalStudents + ' 人（女 ' + g.count + ' / 男 ' + b.count + '，比例 50%，空位 ' + spare + ' 位）｜將啟用「嚴格男女交錯」模式。';
+            cls = 'ok';
+          } else if (b.count <= maxPart) {
+            msg = '學生共 ' + totalStudents + ' 人（女 ' + g.count + ' / 男 ' + b.count + '，非 50%，空位 ' + spare + ' 位）｜將啟用加權模式：男生先排（保證男生不連座），再用女生隔離。';
+            cls = 'info';
+          } else {
+            msg = '學生共 ' + totalStudents + ' 人（女 ' + g.count + ' / 男 ' + b.count + '，非 50%）｜男生人數超過單色不連座上限（' + maxPart + ' 格），將以「男生相鄰最少」先排男生，再用女生盡力隔離。';
+            cls = 'warn';
+          }
+        }
+      }
+
+      matchEl.textContent = msg;
+      matchEl.className = 'live-info ' + cls;
+    }
+
+    function renderList() {
+      var tbody = document.getElementById('listBody');
+      if (entries.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-msg">尚未設定特殊需求（可直接按產生，全員依規則隨機排位）</td></tr>';
+        return;
+      }
+      var html = '';
+      for (var i = 0; i < entries.length; i++) {
+        var gender = detectGender(entries[i].seatNo);
+        var gBadge = gender === 'F'
+          ? '<span class="g-tag g-f">女生</span>'
+          : (gender === 'M'
+            ? '<span class="g-tag g-m">男生</span>'
+            : '<span class="g-tag g-none">未在區間</span>');
+        html += '<tr>'
+          + '<td><strong>' + entries[i].seatNo + ' 號</strong></td>'
+          + '<td>' + gBadge + '</td>'
+          + '<td>' + entries[i].zone + '</td>'
+          + '<td><button class="btn-del" onclick="removeEntry(' + i + ')">移除</button></td>'
+          + '</tr>';
+      }
+      tbody.innerHTML = html;
+    }
+
+    function addEntry() {
+      var seatInput = document.getElementById('seatNo');
+      var zoneSelect = document.getElementById('zone');
+      var status = document.getElementById('status');
+      status.textContent = '';
+
+      var num = parseInt(seatInput.value, 10);
+      if (isNaN(num) || num < 1) {
+        status.textContent = '請輸入有效的學生座號。';
+        seatInput.focus();
+        return;
+      }
+      if (!detectGender(num)) {
+        status.textContent = '座號 ' + num + ' 不在目前的女生或男生座號區間內。';
+        seatInput.focus();
+        return;
+      }
+
+      var zone = zoneSelect.value;
+      var updated = false;
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].seatNo === num) {
+          entries[i].zone = zone;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        entries.push({ seatNo: num, zone: zone });
+        entries.sort(function(a, b) { return a.seatNo - b.seatNo; });
+      }
+
+      seatInput.value = '';
+      seatInput.focus();
+      renderList();
+    }
+
+    function removeEntry(index) {
+      entries.splice(index, 1);
+      renderList();
+    }
+
+    document.getElementById('seatNo').addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addEntry();
+      }
+    });
+
+    function submitAndGenerate() {
+      var status = document.getElementById('status');
+      status.textContent = '';
+
+      var colRows = getColRows();
+      var g = parseRange('girlStart', 'girlEnd');
+      var b = parseRange('boyStart', 'boyEnd');
+
+      if (!g.valid || !b.valid) {
+        status.textContent = '請先修正男女生座號區間。';
+        return;
+      }
+      if (!g.empty && !b.empty && !(g.end < b.start || b.end < g.start)) {
+        status.textContent = '女生與男生座號區間重疊。';
+        return;
+      }
+
+      for (var i = 0; i < entries.length; i++) {
+        if (!detectGender(entries[i].seatNo)) {
+          status.textContent = '特殊需求座號 ' + entries[i].seatNo + ' 不在男女生座號區間內，請移除或修正區間。';
+          return;
+        }
+      }
+
+      var payload = {
+        colRows: colRows,
+        girlStart: g.start,
+        girlEnd: g.end,
+        boyStart: b.start,
+        boyEnd: b.end,
+        specialNeeds: entries
+      };
+
+      var runBtn = document.getElementById('runBtn');
+      runBtn.disabled = true;
+      runBtn.textContent = '排位計算中...';
+
+      google.script.run
+        .withSuccessHandler(function() {
+          google.script.host.close();
+        })
+        .withFailureHandler(function(err) {
+          runBtn.disabled = false;
+          runBtn.textContent = '產生座位表';
+          status.textContent = err.message || '產生失敗，請檢查設定。';
+        })
+        .runSeatingGenerator(payload);
+    }
+
+    updateSummary();
+    renderList();
+  </script>
+</body>
+</html>`;
+
+  const output = HtmlService.createHtmlOutput(html)
+    .setWidth(580)
+    .setHeight(640);
+  SpreadsheetApp.getUi().showModalDialog(output, '座位生成器設定');
+}
+
+/**
+ * 讀取上次儲存的格局與男女區間設定（預設 6×6、女 1~18、男 19~36）
+ */
+function loadSavedSettings() {
+  const fallback = {
+    colRows: [6, 6, 6, 6, 6, 6],
+    girlStart: 1,
+    girlEnd: 18,
+    boyStart: 19,
+    boyEnd: 36
+  };
+  try {
+    const raw = PropertiesService.getDocumentProperties().getProperty(PROP_KEY_SETTINGS);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.colRows) && parsed.colRows.length === CONFIG.COLS) {
+      return {
+        colRows: parsed.colRows.map(v => Math.max(0, parseInt(v, 10) || 0)),
+        girlStart: parsed.girlStart !== undefined ? parsed.girlStart : fallback.girlStart,
+        girlEnd: parsed.girlEnd !== undefined ? parsed.girlEnd : fallback.girlEnd,
+        boyStart: parsed.boyStart !== undefined ? parsed.boyStart : fallback.boyStart,
+        boyEnd: parsed.boyEnd !== undefined ? parsed.boyEnd : fallback.boyEnd
+      };
+    }
+  } catch (e) {
+    // 讀取失敗時使用預設值
+  }
+  return fallback;
+}
+
+/**
+ * 儲存本次格局與男女區間，下次開啟視窗自動帶入
+ */
+function saveSettings(payload) {
+  try {
+    PropertiesService.getDocumentProperties().setProperty(PROP_KEY_SETTINGS, JSON.stringify({
+      colRows: payload.colRows,
+      girlStart: payload.girlStart,
+      girlEnd: payload.girlEnd,
+      boyStart: payload.boyStart,
+      boyEnd: payload.boyEnd
+    }));
+  } catch (e) {
+    // 忽略儲存錯誤
+  }
+}
+
+/**
+ * 若試算表已有「學生名單」且填有區域需求，開啟視窗時自動預載
+ */
+function getInitialSpecialNeedsFromSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(CONFIG.SOURCE_SHEET);
+  if (!sheet) return [];
+
+  const data = sheet.getDataRange().getValues();
+  const list = [];
+  const seen = new Set();
+
+  for (let i = 1; i < data.length; i++) {
+    const seatNo = parseInt(String(data[i][0] || '').trim(), 10);
+    if (isNaN(seatNo) || seatNo < 1 || seen.has(seatNo)) continue;
+
+    const colC = String(data[i][2] || '').trim();
+    const colD = String(data[i][3] || '').trim();
+    const zone = VALID_ZONES.includes(colC) ? colC : (VALID_ZONES.includes(colD) ? colD : '');
+
+    if (zone) {
+      seen.add(seatNo);
+      list.push({ seatNo, zone });
+    }
+  }
+  return list.sort((a, b) => a.seatNo - b.seatNo);
+}
+
+/**
+ * 主程式：驗證條件、依男女比例選擇嚴格交錯或「男生先排＋女生隔離」加權排位
+ */
+function runSeatingGenerator(payload) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 1. 驗證 6 行各行座位數
+  if (!payload || !Array.isArray(payload.colRows) || payload.colRows.length !== CONFIG.COLS) {
+    throw new Error('教室欄位設定錯誤，必須固定為 6 行。');
+  }
+  const colRows = payload.colRows.map(v => parseInt(v, 10));
+  if (colRows.some(v => isNaN(v) || v < 0 || v > 12)) {
+    throw new Error('每行座位數必須為 0～12 的整數。');
+  }
+  const totalSeats = colRows.reduce((sum, v) => sum + v, 0);
+  const maxRows = Math.max(...colRows);
+  if (totalSeats === 0) {
+    throw new Error('總座位數不能為 0，請至少在某一行設定座位。');
+  }
+
+  // 2. 驗證男女座號區間並建立學生清單
+  const girlStart = payload.girlStart !== null && payload.girlStart !== '' ? parseInt(payload.girlStart, 10) : null;
+  const girlEnd = payload.girlEnd !== null && payload.girlEnd !== '' ? parseInt(payload.girlEnd, 10) : null;
+  const boyStart = payload.boyStart !== null && payload.boyStart !== '' ? parseInt(payload.boyStart, 10) : null;
+  const boyEnd = payload.boyEnd !== null && payload.boyEnd !== '' ? parseInt(payload.boyEnd, 10) : null;
+
+  if ((girlStart === null) !== (girlEnd === null)) throw new Error('女生座號起迄須同時填寫或同時留空。');
+  if ((boyStart === null) !== (boyEnd === null)) throw new Error('男生座號起迄須同時填寫或同時留空。');
+  if (girlStart !== null && (isNaN(girlStart) || isNaN(girlEnd) || girlStart < 1 || girlEnd < girlStart)) {
+    throw new Error('女生座號區間無效。');
+  }
+  if (boyStart !== null && (isNaN(boyStart) || isNaN(boyEnd) || boyStart < 1 || boyEnd < boyStart)) {
+    throw new Error('男生座號區間無效。');
+  }
+  if (girlStart !== null && boyStart !== null && !(girlEnd < boyStart || boyEnd < girlStart)) {
+    throw new Error('女生與男生座號區間重疊，請修正後再試。');
+  }
+
+  const nameMap = loadStudentNames(ss);
+  const specialMap = new Map();
+  (payload.specialNeeds || []).forEach(item => {
+    const num = parseInt(item.seatNo, 10);
+    const zone = String(item.zone || '').trim();
+    if (!VALID_ZONES.includes(zone)) {
+      throw new Error(`不支援的特殊區域「${zone}」。`);
+    }
+    specialMap.set(num, zone);
+  });
+
+  const students = [];
+  const validSeatNos = new Set();
+
+  if (girlStart !== null) {
+    for (let n = girlStart; n <= girlEnd; n++) {
+      validSeatNos.add(n);
+      students.push({ seatNo: n, gender: 'F', name: nameMap.get(n) || '', zone: specialMap.get(n) || '' });
+    }
+  }
+  if (boyStart !== null) {
+    for (let n = boyStart; n <= boyEnd; n++) {
+      validSeatNos.add(n);
+      students.push({ seatNo: n, gender: 'M', name: nameMap.get(n) || '', zone: specialMap.get(n) || '' });
+    }
+  }
+
+  if (students.length === 0) {
+    throw new Error('學生人數為 0，請設定女生或男生座號區間。');
+  }
+  if (students.length > totalSeats) {
+    throw new Error(`學生總人數（${students.length} 人）超過總座位數（${totalSeats} 位），請增加行座位數或調整座號區間。`);
+  }
+
+  // 檢查特殊需求座號與各區硬容量上限
+  const zoneNeedCount = {};
+  specialMap.forEach((zone, num) => {
+    if (!validSeatNos.has(num)) {
+      throw new Error(`特殊需求座號「${num} 號」不在設定的男女座號區間內。`);
+    }
+    zoneNeedCount[zone] = (zoneNeedCount[zone] || 0) + 1;
+  });
+
+  Object.keys(zoneNeedCount).forEach(z => {
+    let cap = 0;
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      for (let r = 0; r < colRows[c]; r++) {
+        if (matchZone(r, c, maxRows, z)) cap++;
+      }
+    }
+    if (zoneNeedCount[z] > cap) {
+      throw new Error(`區域「${z}」在目前格局中只有 ${cap} 個座位，但設定了 ${zoneNeedCount[z]} 位特殊需求學生。`);
+    }
+  });
+
+  // 儲存本次常用設定
+  saveSettings({ colRows, girlStart, girlEnd, boyStart, boyEnd });
+
+  const girlCount = students.filter(s => s.gender === 'F').length;
+  const boyCount = students.filter(s => s.gender === 'M').length;
+  const isBalanced50 = (girlCount === boyCount);
+
+  let finalGrid = null;
+  let modeLabel = '';
+
+  // 3. 比例為 50% 時優先執行「嚴格男女交錯」
+  if (isBalanced50) {
+    finalGrid = solveByBipartiteCheckerboard(colRows, maxRows, students);
+    if (finalGrid) {
+      modeLabel = '嚴格男女交錯（男女比例 50%）';
+    }
+  }
+
+  // 4. 比例非 50%（或 50% 因特殊區域過度集中導致嚴格交錯無解）-> 啟動「男生先排、女生隔離」加權演算法
+  if (!finalGrid) {
+    finalGrid = solveWeightedBoysFirst(colRows, maxRows, students);
+    modeLabel = isBalanced50
+      ? '加權優先（特殊區重疊，改以男生先排不連座、女生隔離）'
+      : '加權優先（非 50%：男生先排不連座、女生隔離）';
+  }
+
+  if (!finalGrid) {
+    throw new Error('無法在目前的特殊需求區域限制下完成排位，請檢查各特殊區域人數是否互相重疊超載。');
+  }
+
+  const stats = evaluateGridStats(finalGrid, colRows);
+
+  // 5. 輸出座位表並自動切換檢視
+  const meta = {
+    colRows,
+    maxRows,
+    totalSeats,
+    girlStart,
+    girlEnd,
+    boyStart,
+    boyEnd,
+    girlCount,
+    boyCount,
+    specialCount: students.filter(s => s.zone !== '').length,
+    modeLabel,
+    stats
+  };
+  const outSheet = renderGrid(ss, finalGrid, meta);
+  ss.setActiveSheet(outSheet);
+  return 'OK';
+}
+
+/**
+ * 50% 比例專用：棋盤連通分量雙色法（保證男女皆不與同性相鄰）
+ */
+function solveByBipartiteCheckerboard(colRows, maxRows, students) {
+  const components = findConnectedComponents(colRows, maxRows);
+  const girlCount = students.filter(s => s.gender === 'F').length;
+  const boyCount = students.filter(s => s.gender === 'M').length;
+
+  const maskCount = 1 << components.length;
+  const validMasks = [];
+
+  for (let mask = 0; mask < maskCount; mask++) {
+    let fCells = 0, mCells = 0;
+    for (let i = 0; i < components.length; i++) {
+      const flip = (mask >> i) & 1;
+      if (flip === 0) {
+        fCells += components[i].even.length;
+        mCells += components[i].odd.length;
+      } else {
+        mCells += components[i].even.length;
+        fCells += components[i].odd.length;
+      }
+    }
+    if (fCells >= girlCount && mCells >= boyCount) {
+      validMasks.push(mask);
+    }
+  }
+
+  if (validMasks.length === 0) return null;
+
+  const specialStudents = students.filter(s => s.zone !== '');
+  const generalF = students.filter(s => s.zone === '' && s.gender === 'F');
+  const generalM = students.filter(s => s.zone === '' && s.gender === 'M');
+
+  for (const mask of shuffle(validMasks)) {
+    const cellGender = Array.from({ length: maxRows }, () => Array(CONFIG.COLS).fill(null));
+    for (let i = 0; i < components.length; i++) {
+      const flip = (mask >> i) & 1;
+      const evenGender = flip === 0 ? 'F' : 'M';
+      const oddGender = flip === 0 ? 'M' : 'F';
+      components[i].even.forEach(pt => { cellGender[pt.r][pt.c] = evenGender; });
+      components[i].odd.forEach(pt => { cellGender[pt.r][pt.c] = oddGender; });
+    }
+
+    for (let attempt = 0; attempt < CONFIG.MAX_ATTEMPTS; attempt++) {
+      const grid = Array.from({ length: maxRows }, () => Array(CONFIG.COLS).fill(null));
+      const unassigned = shuffle([...specialStudents]);
+      let ok = true;
+
+      while (unassigned.length > 0) {
+        const buckets = {};
+        unassigned.forEach(s => {
+          const key = `${s.zone}|${s.gender}`;
+          if (!buckets[key]) buckets[key] = { zone: s.zone, gender: s.gender, count: 0 };
+          buckets[key].count++;
+        });
+
+        let bestKey = null;
+        let minSlack = Infinity;
+        let bestCells = [];
+
+        for (const key of shuffle(Object.keys(buckets))) {
+          const b = buckets[key];
+          const cells = getAvailableCellsWithGender(grid, colRows, maxRows, cellGender, b.zone, b.gender);
+          const slack = cells.length - b.count;
+          if (slack < minSlack) {
+            minSlack = slack;
+            bestKey = key;
+            bestCells = cells;
+          }
+        }
+
+        if (minSlack < 0 || bestCells.length === 0) {
+          ok = false;
+          break;
+        }
+
+        const [targetZone, targetGender] = bestKey.split('|');
+        const idx = unassigned.findIndex(s => s.zone === targetZone && s.gender === targetGender);
+        const student = unassigned.splice(idx, 1)[0];
+        const pick = bestCells[Math.floor(Math.random() * bestCells.length)];
+        grid[pick.r][pick.c] = student;
+      }
+
+      if (!ok) continue;
+
+      const emptyF = [];
+      const emptyM = [];
+      for (let c = 0; c < CONFIG.COLS; c++) {
+        for (let r = 0; r < colRows[c]; r++) {
+          if (grid[r][c] !== null) continue;
+          if (cellGender[r][c] === 'F') emptyF.push({ r, c });
+          else if (cellGender[r][c] === 'M') emptyM.push({ r, c });
+        }
+      }
+
+      if (emptyF.length < generalF.length || emptyM.length < generalM.length) continue;
+
+      placeGeneralFrontPreferred(grid, generalF, emptyF);
+      placeGeneralFrontPreferred(grid, generalM, emptyM);
+      return grid;
+    }
+  }
+  return null;
+}
+
+/**
+ * 非 50% 比例專用加權演算法：
+ * 第一階段：男生先排（以「男生互不相鄰」為最高權重，優先使用同色棋盤格）
+ * 第二階段：再用女生隔離（優先填入緊鄰男生的座位將男生隔開，並盡量減少女生相鄰）
+ * 第三階段：若仍有可優化衝突，執行保留特殊區域條件的局部交換最佳化
+ */
+function solveWeightedBoysFirst(colRows, maxRows, students) {
+  const specialBoys = students.filter(s => s.gender === 'M' && s.zone !== '');
+  const generalBoys = students.filter(s => s.gender === 'M' && s.zone === '');
+  const specialGirls = students.filter(s => s.gender === 'F' && s.zone !== '');
+  const generalGirls = students.filter(s => s.gender === 'F' && s.zone === '');
+
+  const totalBoys = specialBoys.length + generalBoys.length;
+
+  // 統計奇偶棋盤格數，決定優先給男生使用的棋盤色
+  let evenCount = 0, oddCount = 0;
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if ((r + c) % 2 === 0) evenCount++;
+      else oddCount++;
+    }
+  }
+
+  // 統計特殊需求女生在各區域的需求數，避免男生階段先佔光女生必坐區域
+  const girlZoneNeed = {};
+  specialGirls.forEach(g => {
+    girlZoneNeed[g.zone] = (girlZoneNeed[g.zone] || 0) + 1;
+  });
+
+  let bestGrid = null;
+  let bestCost = Infinity;
+
+  for (let trial = 0; trial < CONFIG.WEIGHTED_TRIALS; trial++) {
+    const grid = Array.from({ length: maxRows }, () => Array(CONFIG.COLS).fill(null));
+    let ok = true;
+
+    // 選擇本次嘗試的男生棋盤偏白色（若其中一色容量較大則偏向該色，否則隨機）
+    let preferredBoyParity;
+    if (evenCount >= totalBoys && oddCount < totalBoys) {
+      preferredBoyParity = Math.random() < 0.9 ? 0 : 1;
+    } else if (oddCount >= totalBoys && evenCount < totalBoys) {
+      preferredBoyParity = Math.random() < 0.9 ? 1 : 0;
+    } else if (evenCount > oddCount) {
+      preferredBoyParity = Math.random() < 0.85 ? 0 : 1;
+    } else if (oddCount > evenCount) {
+      preferredBoyParity = Math.random() < 0.85 ? 1 : 0;
+    } else {
+      preferredBoyParity = Math.random() < 0.5 ? 0 : 1;
+    }
+
+    // ===== 第一階段（1a）：先排有特殊區域需求的男生 =====
+    const unassignedSpecialBoys = shuffle([...specialBoys]);
+    while (unassignedSpecialBoys.length > 0) {
+      const zoneCounts = {};
+      unassignedSpecialBoys.forEach(b => {
+        zoneCounts[b.zone] = (zoneCounts[b.zone] || 0) + 1;
+      });
+
+      let targetZone = null;
+      let minSlack = Infinity;
+      let zoneCells = [];
+
+      for (const z of shuffle(Object.keys(zoneCounts))) {
+        const cells = getEmptyCellsInZone(grid, colRows, maxRows, z);
+        const slack = cells.length - zoneCounts[z];
+        if (slack < minSlack) {
+          minSlack = slack;
+          targetZone = z;
+          zoneCells = cells;
+        }
+      }
+
+      if (minSlack < 0 || zoneCells.length === 0) {
+        ok = false;
+        break;
+      }
+
+      const bIdx = unassignedSpecialBoys.findIndex(b => b.zone === targetZone);
+      const boy = unassignedSpecialBoys.splice(bIdx, 1)[0];
+
+      // 優先選擇不影響特殊需求女生容量的空位
+      const safeCells = zoneCells.filter(pt => !starvesSpecialGirls(grid, colRows, maxRows, pt.r, pt.c, girlZoneNeed, specialGirls.length));
+      const pool = safeCells.length > 0 ? safeCells : zoneCells;
+
+      const pick = pickBestSeatForBoy(grid, colRows, pool, preferredBoyParity);
+      grid[pick.r][pick.c] = boy;
+    }
+    if (!ok) continue;
+
+    // ===== 第一階段（1b）：排入一般男生（嚴格避免男生相鄰） =====
+    for (const boy of shuffle([...generalBoys])) {
+      const allEmpty = getAllEmptyCells(grid, colRows);
+      const safeCells = allEmpty.filter(pt => !starvesSpecialGirls(grid, colRows, maxRows, pt.r, pt.c, girlZoneNeed, specialGirls.length));
+      if (safeCells.length === 0) {
+        ok = false;
+        break;
+      }
+      const pick = pickBestSeatForBoy(grid, colRows, safeCells, preferredBoyParity);
+      grid[pick.r][pick.c] = boy;
+    }
+    if (!ok) continue;
+
+    // ===== 第二階段（2a）：排入有特殊區域需求的女生（優先坐男生旁進行隔離） =====
+    const unassignedSpecialGirls = shuffle([...specialGirls]);
+    while (unassignedSpecialGirls.length > 0) {
+      const zoneCounts = {};
+      unassignedSpecialGirls.forEach(g => {
+        zoneCounts[g.zone] = (zoneCounts[g.zone] || 0) + 1;
+      });
+
+      let targetZone = null;
+      let minSlack = Infinity;
+      let zoneCells = [];
+
+      for (const z of shuffle(Object.keys(zoneCounts))) {
+        const cells = getEmptyCellsInZone(grid, colRows, maxRows, z);
+        const slack = cells.length - zoneCounts[z];
+        if (slack < minSlack) {
+          minSlack = slack;
+          targetZone = z;
+          zoneCells = cells;
+        }
+      }
+
+      if (minSlack < 0 || zoneCells.length === 0) {
+        ok = false;
+        break;
+      }
+
+      const gIdx = unassignedSpecialGirls.findIndex(g => g.zone === targetZone);
+      const girl = unassignedSpecialGirls.splice(gIdx, 1)[0];
+      const pick = pickBestSeatForGirlIsolation(grid, colRows, maxRows, zoneCells);
+      grid[pick.r][pick.c] = girl;
+    }
+    if (!ok) continue;
+
+    // ===== 第二階段（2b）：排入一般女生（優先緊鄰男生隔離，其次減少女生連座） =====
+    for (const girl of shuffle([...generalGirls])) {
+      const allEmpty = getAllEmptyCells(grid, colRows);
+      if (allEmpty.length === 0) {
+        ok = false;
+        break;
+      }
+      const pick = pickBestSeatForGirlIsolation(grid, colRows, maxRows, allEmpty);
+      grid[pick.r][pick.c] = girl;
+    }
+    if (!ok) continue;
+
+    // ===== 第三階段：局部交換優化（確保男生相鄰數達最低值，且不違反特殊區域） =====
+    let stats = evaluateGridStats(grid, colRows);
+    if (stats.boyBoyAdj > 0 || stats.girlGirlAdj > 0) {
+      refineGridBySwaps(grid, colRows, maxRows, 180);
+      stats = evaluateGridStats(grid, colRows);
+    }
+
+    const cost = computeWeightedCost(stats);
+    if (cost < bestCost || (cost === bestCost && Math.random() < 0.25)) {
+      bestCost = cost;
+      bestGrid = cloneGrid(grid);
+    }
+
+    // 若已達完美狀態（男生 0 相鄰、女生 0 相鄰），直接採用以保有隨機性並加速
+    if (stats.boyBoyAdj === 0 && stats.girlGirlAdj === 0) {
+      return bestGrid;
+    }
+  }
+
+  return bestGrid;
+}
+
+/**
+ * 為男生挑選最佳空位：
+ * 最高權重避免與其他男生相鄰，其次優先落在男生棋盤色以利後續女生隔離
+ */
+function pickBestSeatForBoy(grid, colRows, candidates, preferredBoyParity) {
+  let bestCell = candidates[0];
+  let bestScore = Infinity;
+
+  for (const pt of candidates) {
+    const adjBoys = countAdjacentGender(grid, colRows, pt.r, pt.c, 'M');
+    const wrongParity = ((pt.r + pt.c) % 2 !== preferredBoyParity) ? 1 : 0;
+    const score = adjBoys * 10000 + wrongParity * 50 + Math.random() * 5;
+    if (score < bestScore) {
+      bestScore = score;
+      bestCell = pt;
+    }
+  }
+  return bestCell;
+}
+
+/**
+ * 為女生挑選最佳隔離座位：
+ * 優先挑選「周圍男生數最多」的位置將男生隔開，其次避免與其他女生相鄰，餘位則優先填前排
+ */
+function pickBestSeatForGirlIsolation(grid, colRows, maxRows, candidates) {
+  let bestCell = candidates[0];
+  let bestScore = -Infinity;
+
+  for (const pt of candidates) {
+    const adjBoys = countAdjacentGender(grid, colRows, pt.r, pt.c, 'M');
+    const adjGirls = countAdjacentGender(grid, colRows, pt.r, pt.c, 'F');
+    const frontBonus = (maxRows - 1 - pt.r) * 2;
+    const score = adjBoys * 100 - adjGirls * 40 + frontBonus + Math.random() * 5;
+    if (score > bestScore) {
+      bestScore = score;
+      bestCell = pt;
+    }
+  }
+  return bestCell;
+}
+
+/**
+ * 檢查若將一名男生放入 (r, c)，是否會導致特殊需求女生的區域空位不足
+ */
+function starvesSpecialGirls(grid, colRows, maxRows, targetR, targetC, girlZoneNeed, totalSpecialGirls) {
+  if (totalSpecialGirls === 0) return false;
+
+  const neededZones = Object.keys(girlZoneNeed);
+  for (const z of neededZones) {
+    if (!matchZone(targetR, targetC, maxRows, z)) continue;
+    let emptyInZone = 0;
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      for (let r = 0; r < colRows[c]; r++) {
+        if (grid[r][c] === null && !(r === targetR && c === targetC) && matchZone(r, c, maxRows, z)) {
+          emptyInZone++;
+        }
+      }
+    }
+    if (emptyInZone < girlZoneNeed[z]) return true;
+  }
+
+  // 同時檢查所有特殊女生區域聯集的總空位數
+  let unionEmpty = 0;
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if (grid[r][c] !== null || (r === targetR && c === targetC)) continue;
+      if (neededZones.some(z => matchZone(r, c, maxRows, z))) {
+        unionEmpty++;
+      }
+    }
+  }
+  return unionEmpty < totalSpecialGirls;
+}
+
+/**
+ * 局部交換優化：在不破壞任何學生特殊區域的前提下，進一步降低男生相鄰與女生相鄰
+ */
+function refineGridBySwaps(grid, colRows, maxRows, iterations) {
+  const validCells = [];
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      validCells.push({ r, c });
+    }
+  }
+  if (validCells.length < 2) return;
+
+  let curCost = computeWeightedCost(evaluateGridStats(grid, colRows));
+
+  for (let i = 0; i < iterations; i++) {
+    const a = validCells[Math.floor(Math.random() * validCells.length)];
+    const b = validCells[Math.floor(Math.random() * validCells.length)];
+    if (a.r === b.r && a.c === b.c) continue;
+
+    const sA = grid[a.r][a.c];
+    const sB = grid[b.r][b.c];
+    if (!sA && !sB) continue;
+    if (sA && sB && sA.gender === sB.gender) continue;
+
+    // 確認互換後雙方仍滿足各自的特殊區域限制
+    if (sA && sA.zone && !matchZone(b.r, b.c, maxRows, sA.zone)) continue;
+    if (sB && sB.zone && !matchZone(a.r, a.c, maxRows, sB.zone)) continue;
+
+    grid[a.r][a.c] = sB;
+    grid[b.r][b.c] = sA;
+
+    const nextCost = computeWeightedCost(evaluateGridStats(grid, colRows));
+    if (nextCost < curCost) {
+      curCost = nextCost;
+    } else {
+      grid[a.r][a.c] = sA;
+      grid[b.r][b.c] = sB;
+    }
+  }
+}
+
+/**
+ * 加權代價函數：
+ * 男生相鄰權重最高（10,000），女生相鄰次之（20），並獎勵男女相鄰隔離（-2）
+ */
+function computeWeightedCost(stats) {
+  return stats.boyBoyAdj * 10000 + stats.girlGirlAdj * 20 - stats.boyGirlAdj * 2;
+}
+
+/**
+ * 計算全班上下左右相鄰統計：男生相鄰組數、女生相鄰組數、男女隔離組數
+ */
+function evaluateGridStats(grid, colRows) {
+  let boyBoyAdj = 0;
+  let girlGirlAdj = 0;
+  let boyGirlAdj = 0;
+
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      const cur = grid[r][c];
+      if (!cur) continue;
+
+      // 檢查右鄰與下鄰即可不重複計算每一對相鄰座位
+      const neighbors = [
+        { r: r, c: c + 1 },
+        { r: r + 1, c: c }
+      ];
+      for (const nb of neighbors) {
+        if (nb.c < CONFIG.COLS && nb.r < colRows[nb.c]) {
+          const other = grid[nb.r][nb.c];
+          if (!other) continue;
+          if (cur.gender === 'M' && other.gender === 'M') boyBoyAdj++;
+          else if (cur.gender === 'F' && other.gender === 'F') girlGirlAdj++;
+          else boyGirlAdj++;
+        }
+      }
+    }
+  }
+
+  return { boyBoyAdj, girlGirlAdj, boyGirlAdj };
+}
+
+/**
+ * 計算座標 (r, c) 上下左右四鄰中，指定性別的學生人數
+ */
+function countAdjacentGender(grid, colRows, r, c, gender) {
+  const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+  let count = 0;
+  for (const [dr, dc] of dirs) {
+    const nr = r + dr;
+    const nc = c + dc;
+    if (nc >= 0 && nc < CONFIG.COLS && nr >= 0 && nr < colRows[nc]) {
+      const nb = grid[nr][nc];
+      if (nb && nb.gender === gender) count++;
+    }
+  }
+  return count;
+}
+
+function getEmptyCellsInZone(grid, colRows, maxRows, zone) {
+  const list = [];
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if (grid[r][c] === null && matchZone(r, c, maxRows, zone)) {
+        list.push({ r, c });
+      }
+    }
+  }
+  return list;
+}
+
+function getAllEmptyCells(grid, colRows) {
+  const list = [];
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if (grid[r][c] === null) list.push({ r, c });
+    }
+  }
+  return list;
+}
+
+function cloneGrid(grid) {
+  return grid.map(row => row.slice());
+}
+
+/**
+ * 將一般生隨機放入空位（有餘位時優先留空於最後列）
+ */
+function placeGeneralFrontPreferred(grid, studentList, emptyCells) {
+  const shuffledCells = shuffle([...emptyCells]);
+  if (emptyCells.length > studentList.length) {
+    shuffledCells.sort((a, b) => a.r - b.r);
+  }
+  const chosenCells = shuffle(shuffledCells.slice(0, studentList.length));
+  const shuffledStudents = shuffle([...studentList]);
+  for (let i = 0; i < shuffledStudents.length; i++) {
+    grid[chosenCells[i].r][chosenCells[i].c] = shuffledStudents[i];
+  }
+}
+
+/**
+ * 找出有效座位的四向連通分量，並依座標奇偶 (r+c)%2 分組
+ */
+function findConnectedComponents(colRows, maxRows) {
+  const visited = Array.from({ length: maxRows }, () => Array(CONFIG.COLS).fill(false));
+  const components = [];
+  const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if (visited[r][c]) continue;
+      const comp = { even: [], odd: [] };
+      const queue = [{ r, c }];
+      visited[r][c] = true;
+
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        if ((cur.r + cur.c) % 2 === 0) comp.even.push(cur);
+        else comp.odd.push(cur);
+
+        for (const [dr, dc] of dirs) {
+          const nr = cur.r + dr;
+          const nc = cur.c + dc;
+          if (nc >= 0 && nc < CONFIG.COLS && nr >= 0 && nr < colRows[nc] && !visited[nr][nc]) {
+            visited[nr][nc] = true;
+            queue.push({ r: nr, c: nc });
+          }
+        }
+      }
+      components.push(comp);
+    }
+  }
+  return components;
+}
+
+/**
+ * 取得符合指定區域與棋盤限定性別的空位
+ */
+function getAvailableCellsWithGender(grid, colRows, maxRows, cellGender, zone, gender) {
+  const cells = [];
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    for (let r = 0; r < colRows[c]; r++) {
+      if (grid[r][c] === null && cellGender[r][c] === gender && matchZone(r, c, maxRows, zone)) {
+        cells.push({ r, c });
+      }
+    }
+  }
+  return cells;
+}
+
+/**
+ * 判斷座標是否符合 5 大特殊區域（依目前格局最大列數自動對齊）
+ */
+function matchZone(r, c, maxRows, zone) {
+  switch (zone) {
+    case '前2列':    return r < 2;
+    case '後2列':    return r >= Math.max(0, maxRows - 2);
+    case '左2排':    return c === 0 || c === 1;
+    case '右2排':    return c === 4 || c === 5;
+    case '其他區域': return r >= 2 && r < maxRows - 2 && (c === 2 || c === 3);
+    default:         return true;
+  }
+}
+
+/**
+ * 讀取「學生名單」中的姓名（選填）
+ */
+function loadStudentNames(ss) {
+  const map = new Map();
+  const sheet = ss.getSheetByName(CONFIG.SOURCE_SHEET);
+  if (!sheet) return map;
+
+  const data = sheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    const num = parseInt(String(data[i][0] || '').trim(), 10);
+    const name = String(data[i][1] || '').trim();
+    if (!isNaN(num) && num >= 1 && name) {
+      map.set(num, name);
+    }
+  }
+  return map;
+}
+
+/**
+ * 為實際存在的座位建立連續座位編號（1 ~ 總座位數）
+ */
+function buildSeatNumberMap(colRows, maxRows) {
+  const map = Array.from({ length: maxRows }, () => Array(CONFIG.COLS).fill(null));
+  let seq = 1;
+  if (CONFIG.NUMBERING_MODE === 'COL') {
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      for (let r = 0; r < colRows[c]; r++) {
+        map[r][c] = seq++;
+      }
+    }
+  } else {
+    for (let r = 0; r < maxRows; r++) {
+      for (let c = 0; c < CONFIG.COLS; c++) {
+        if (r < colRows[c]) map[r][c] = seq++;
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * Fisher-Yates 洗牌
+ */
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+/**
+ * 繪製依各行座位數動態調整的 6 行座位表
+ */
+function renderGrid(ss, grid, meta) {
+  const {
+    colRows, maxRows, totalSeats,
+    girlStart, girlEnd, boyStart, boyEnd,
+    girlCount, boyCount, specialCount,
+    modeLabel, stats
+  } = meta;
+
+  let outSheet = ss.getSheetByName(CONFIG.OUTPUT_SHEET);
+  if (!outSheet) {
+    outSheet = ss.insertSheet(CONFIG.OUTPUT_SHEET);
+  }
+  outSheet.clear();
+
+  // 第 1 列：講台
+  outSheet.getRange(1, 2, 1, CONFIG.COLS).merge()
+    .setValue('【 講 台 】')
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setFontSize(14)
+    .setBackground('#E8EEF5');
+  outSheet.setRowHeight(1, 36);
+
+  // 第 2 列：6 行標頭（含每行座位數）
+  const colTitles = ['第 1 行（左）', '第 2 行（左）', '第 3 行', '第 4 行', '第 5 行（右）', '第 6 行（右）'];
+  const colHeaderRow = [''].concat(colTitles.map((t, i) => `${t}\n（${colRows[i]} 位）`));
+  outSheet.getRange(2, 1, 1, CONFIG.COLS + 1)
+    .setValues([colHeaderRow])
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setBackground('#F4F6F8');
+  outSheet.setRowHeight(2, 36);
+
+  // 第 3 ~ (2 + maxRows) 列：列標頭
+  const rowLabels = [];
+  for (let r = 0; r < maxRows; r++) {
+    let suffix = '';
+    if (r < 2) suffix = '（前）';
+    else if (r >= maxRows - 2) suffix = '（後）';
+    rowLabels.push([`第 ${r + 1} 列${suffix}`]);
+  }
+  outSheet.getRange(3, 1, maxRows, 1)
+    .setValues(rowLabels)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontWeight('bold')
+    .setBackground('#F4F6F8');
+
+  // 準備座位內容與顏色（女生淡粉、男生淡藍；有特殊需求加重底色與★標記）
+  const seatNumMap = buildSeatNumberMap(colRows, maxRows);
+  const values = [];
+  const bgColors = [];
+
+  for (let r = 0; r < maxRows; r++) {
+    const rowVal = [];
+    const rowBg = [];
+    for (let c = 0; c < CONFIG.COLS; c++) {
+      if (r >= colRows[c]) {
+        rowVal.push('');
+        rowBg.push('#FFFFFF');
+        continue;
+      }
+      const seatNum = seatNumMap[r][c];
+      const s = grid[r][c];
+      if (s) {
+        const gLabel = s.gender === 'F' ? '女' : '男';
+        const namePart = s.name ? ` ${s.name}` : '';
+        const zonePart = s.zone ? `\n★ ${s.zone}` : '';
+        rowVal.push(`座位 ${seatNum}\n${s.seatNo}號${namePart}（${gLabel}）${zonePart}`);
+
+        if (s.gender === 'F') {
+          rowBg.push(s.zone ? '#F8C6D4' : '#FCE8EC');
+        } else {
+          rowBg.push(s.zone ? '#C5DCFA' : '#E8F0FE');
+        }
+      } else {
+        rowVal.push(`座位 ${seatNum}\n（空位）`);
+        rowBg.push('#F5F5F5');
+      }
+    }
+    values.push(rowVal);
+    bgColors.push(rowBg);
+  }
+
+  const gridRange = outSheet.getRange(3, 2, maxRows, CONFIG.COLS);
+  gridRange.setValues(values)
+    .setBackgrounds(bgColors)
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle')
+    .setFontSize(11);
+
+  // 僅針對各行實際存在的座位繪製格線
+  for (let c = 0; c < CONFIG.COLS; c++) {
+    if (colRows[c] > 0) {
+      outSheet.getRange(3, c + 2, colRows[c], 1)
+        .setBorder(true, true, true, true, true, true);
+    }
+  }
+
+  // 調整欄寬與列高
+  outSheet.setColumnWidth(1, 100);
+  for (let c = 2; c <= CONFIG.COLS + 1; c++) {
+    outSheet.setColumnWidth(c, 130);
+  }
+  for (let r = 3; r < 3 + maxRows; r++) {
+    outSheet.setRowHeight(r, 70);
+  }
+
+  // 底部統計與相鄰檢核資訊
+  const timestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy/MM/dd HH:mm:ss');
+  const girlText = girlStart !== null ? `女生 ${girlStart}~${girlEnd}號（${girlCount}人）` : '女生 0人';
+  const boyText = boyStart !== null ? `男生 ${boyStart}~${boyEnd}號（${boyCount}人）` : '男生 0人';
+  const noteRow = 3 + maxRows + 1;
+
+  outSheet.getRange(noteRow, 2, 1, CONFIG.COLS).merge()
+    .setValue(`模式：${modeLabel} ｜ 檢核：男生相鄰 ${stats.boyBoyAdj} 組、女生相鄰 ${stats.girlGirlAdj} 組`)
+    .setFontSize(10)
+    .setFontWeight('bold')
+    .setFontColor(stats.boyBoyAdj === 0 ? '#137333' : '#B06000');
+
+  outSheet.getRange(noteRow + 1, 2, 1, CONFIG.COLS).merge()
+    .setValue(`產生時間：${timestamp} ｜ 各行座位：[${colRows.join(', ')}]（共 ${totalSeats} 位）｜ ${girlText}、${boyText} ｜ 特殊需求：${specialCount} 人（深底★標記）`)
+    .setFontSize(10)
+    .setFontColor('#555555');
+
+  return outSheet;
+}
